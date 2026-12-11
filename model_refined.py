@@ -3,7 +3,7 @@
 # Reuse your completed Problem 2 implementations or implement alternatives.
 # You may modify the architecture and training methods in this file.
 # Optional hooks: configure_optimizer(model, settings), learning_rate(step, settings).
-"""Independent model implementation for Problem 3."""
+"""Problem 3: replace learned position embeddings with ALiBi distance biases."""
 import math
 import torch
 from torch import nn
@@ -37,12 +37,14 @@ class CausalSelfAttention(nn.Module):
         self.c_proj = nn.Linear(config.n_embd, config.n_embd)
         self.attn_dropout = nn.Dropout(config.dropout)
         self.resid_dropout = nn.Dropout(config.dropout)
-        self.register_buffer(
-            "causal_mask",
-            torch.tril(torch.ones(config.block_size, config.block_size, dtype=torch.bool))
-            .view(1, 1, config.block_size, config.block_size),
-            persistent=False,
-        )
+        # ALiBi (Press et al., 2022). The eight heads use slopes 1/2 through 1/256.
+        positions = torch.arange(config.block_size)
+        distance = positions[:, None] - positions[None, :]
+        heads = torch.arange(1, config.n_head + 1, dtype=torch.float32)
+        slopes = 2.0 ** (-8.0 * heads / config.n_head)
+        bias = -slopes[:, None, None] * distance
+        bias = bias.masked_fill(distance < 0, float("-inf"))
+        self.register_buffer("attention_bias", bias.unsqueeze(0), persistent=False)
 
     def forward(self, x):
         """Masked multi-head attention."""
@@ -51,10 +53,9 @@ class CausalSelfAttention(nn.Module):
         # Each of q, k, v has shape (B, number of heads, T, head size).
         q, k, v = [a.reshape(batch_size, length, self.n_head, self.head_dim)
                    .transpose(1, 2) for a in (q, k, v)]
-        # True means the query may attend to the key position.
-        mask = self.causal_mask[:, :, :length, :length]
-        # Copy your implementation of 2a from model.py or implement an alternative.
-        raise NotImplementedError("Implement attention for Problem 3")
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        weights = F.softmax(scores + self.attention_bias[:, :, :length, :length], dim=-1)
+        out = self.attn_dropout(weights) @ v
         out = out.transpose(1, 2).reshape(batch_size, length, embedding_size)
         return self.resid_dropout(self.c_proj(out))
 
@@ -81,8 +82,8 @@ class Block(nn.Module):
 
     def forward(self, x):
         """Transformer block."""
-        # Copy your implementation of 2b from model.py or implement an alternative.
-        raise NotImplementedError("Implement Transformer block for Problem 3")
+        x = self.ln_1(x + self.attn(x))
+        return self.ln_2(x + self.mlp(x))
 
 
 class GPT(nn.Module):
@@ -90,7 +91,6 @@ class GPT(nn.Module):
         super().__init__()
         self.config = config
         self.wte = nn.Embedding(config.vocab_size, config.n_embd)
-        self.wpe = nn.Embedding(config.block_size, config.n_embd)
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layer)])
         # Unembedding: map each embedding to scores for the vocabulary.
@@ -113,11 +113,10 @@ class GPT(nn.Module):
 
     def forward(self, idx):
         """Predict next-token logits of shape (B, T, V), where V=512."""
-        positions = torch.arange(idx.shape[1], device=idx.device)
-        token_embeddings = self.wte(idx)
-        position_embeddings = self.wpe(positions)
-        # Copy your implementation of 2c from model.py or implement an alternative.
-        raise NotImplementedError("Implement GPT forward for Problem 3")
+        x = self.drop(self.wte(idx))
+        for block in self.blocks:
+            x = block(x)
+        return self.lm_head(x)
 
     def num_parameters(self):
         return sum(parameter.numel() for parameter in self.parameters())
@@ -130,8 +129,7 @@ def causal_lm_loss(logits, targets):
     """Cross-entropy loss for predicting the next token."""
     scores = logits.reshape(-1, logits.shape[-1])
     correct_tokens = targets.reshape(-1)
-    # Copy your implementation of 2d from model.py or implement an alternative.
-    raise NotImplementedError("Implement next-token loss for Problem 3")
+    return F.cross_entropy(scores, correct_tokens)
 
 
 def train_step(model, optimizer, x, y, grad_clip=1.0):
@@ -168,8 +166,9 @@ def generate(model, idx, max_new_tokens, temperature=0.0, top_k=None, generator=
     try:
         for _ in range(max_new_tokens):
             context = idx[:, -model.config.block_size:]
-            # Copy your implementation of 2e from model.py or implement an alternative.
-            raise NotImplementedError("Implement text generation for Problem 3")
+            scores = model(context)[:, -1, :]
+            next_token = select_next_token(scores, temperature, top_k, generator)
+            idx = torch.cat((idx, next_token), dim=1)
         return idx
     finally:
         model.train(was_training)
